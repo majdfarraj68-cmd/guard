@@ -48,8 +48,8 @@ jobs:
                   applicationId = "com.example.guard"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 21
-                  versionName = "21"
+                  versionCode = 22
+                  versionName = "22"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -77,6 +77,10 @@ jobs:
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+              <uses-feature android:name="android.hardware.sensor.compass" android:required="false" />
+              <uses-feature android:name="android.hardware.location" android:required="false" />
               <queries>
                   <package android:name="com.google.android.youtube" />
               </queries>
@@ -533,6 +537,339 @@ jobs:
           }
           EOF_FILE
           mkdir -p app/src/main/java/com/example/guard
+          cat > app/src/main/java/com/example/guard/Cities.kt <<'EOF_FILE'
+          package com.example.guard
+
+          // Fallback list for people who prefer not to share their location (coordinates are city centres).
+          object Cities {
+              class City(val name: String, val lat: Double, val lon: Double)
+
+              val all: List<City> = listOf(
+                  City("عمّان", 31.9454, 35.9284),
+                  City("القدس", 31.7683, 35.2137),
+                  City("رام الله", 31.9038, 35.2034),
+                  City("غزة", 31.5017, 34.4668),
+                  City("بيروت", 33.8938, 35.5018),
+                  City("دمشق", 33.5138, 36.2765),
+                  City("بغداد", 33.3152, 44.3661),
+                  City("القاهرة", 30.0444, 31.2357),
+                  City("الإسكندرية", 31.2001, 29.9187),
+                  City("الرياض", 24.7136, 46.6753),
+                  City("جدة", 21.4858, 39.1925),
+                  City("المدينة المنورة", 24.5247, 39.5692),
+                  City("الكويت", 29.3759, 47.9774),
+                  City("الدوحة", 25.2854, 51.5310),
+                  City("أبوظبي", 24.4539, 54.3773),
+                  City("دبي", 25.2048, 55.2708),
+                  City("مسقط", 23.5880, 58.3829),
+                  City("صنعاء", 15.3694, 44.1910),
+                  City("الخرطوم", 15.5007, 32.5599),
+                  City("طرابلس", 32.8872, 13.1913),
+                  City("تونس", 36.8065, 10.1815),
+                  City("الجزائر", 36.7538, 3.0588),
+                  City("الرباط", 34.0209, -6.8416),
+                  City("الدار البيضاء", 33.5731, -7.5898),
+                  City("إسطنبول", 41.0082, 28.9784),
+                  City("لندن", 51.5074, -0.1278),
+                  City("باريس", 48.8566, 2.3522),
+                  City("برلين", 52.5200, 13.4050),
+                  City("نيويورك", 40.7128, -74.0060),
+                  City("تورنتو", 43.6532, -79.3832),
+                  City("سيدني", -33.8688, 151.2093),
+                  City("جاكرتا", -6.2088, 106.8456),
+                  City("كوالالمبور", 3.1390, 101.6869),
+                  City("كراتشي", 24.8607, 67.0011)
+              )
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/guard
+          cat > app/src/main/java/com/example/guard/CompassSensor.kt <<'EOF_FILE'
+          package com.example.guard
+
+          import android.app.Activity
+          import android.content.Context
+          import android.hardware.Sensor
+          import android.hardware.SensorEvent
+          import android.hardware.SensorEventListener
+          import android.hardware.SensorManager
+
+          // Reads the phone's orientation sensors and reports a smoothed MAGNETIC heading.
+          // Prefers the fused rotation vector; falls back to the geomagnetic rotation vector, then to accelerometer + magnetometer.
+          class CompassSensor(private val ctx: Context, private val listener: Listener) : SensorEventListener {
+              interface Listener {
+                  fun onHeading(magnetic: Float)
+                  fun onQuality(accuracy: Int, field: Float)
+              }
+
+              private val sm = ctx.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+              private val rotVec: Sensor? = sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+              private val geoVec: Sensor? = sm.getDefaultSensor(Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR)
+              private val accel: Sensor? = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+              private val mag: Sensor? = sm.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
+
+              val available: Boolean
+                  get() = rotVec != null || geoVec != null || (accel != null && mag != null)
+
+              private val gravity = FloatArray(3)
+              private val geomag = FloatArray(3)
+              private var haveG = false
+              private var haveM = false
+              private val rm = FloatArray(9)
+              private var sinAvg = 0f
+              private var cosAvg = 0f
+              private var primed = false
+              private var field = 0f
+              private var useAccelMag = false
+
+              fun start() {
+                  primed = false
+                  haveG = false
+                  haveM = false
+                  useAccelMag = false
+                  val main = rotVec ?: geoVec
+                  if (main != null) {
+                      sm.registerListener(this, main, SensorManager.SENSOR_DELAY_UI)
+                  } else if (accel != null && mag != null) {
+                      useAccelMag = true
+                      sm.registerListener(this, accel, SensorManager.SENSOR_DELAY_UI)
+                  }
+                  // always listen to the magnetometer: field strength + accuracy (and the heading itself in accel+mag mode)
+                  if (mag != null) sm.registerListener(this, mag, SensorManager.SENSOR_DELAY_UI)
+              }
+
+              fun stop() {
+                  sm.unregisterListener(this)
+              }
+
+              private fun lowPass(input: FloatArray, out: FloatArray, first: Boolean) {
+                  for (i in 0 until 3) out[i] = if (first) input[i] else out[i] + 0.15f * (input[i] - out[i])
+              }
+
+              override fun onSensorChanged(e: SensorEvent) {
+                  when (e.sensor.type) {
+                      Sensor.TYPE_ROTATION_VECTOR, Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR -> {
+                          SensorManager.getRotationMatrixFromVector(rm, e.values)
+                          emit()
+                      }
+                      Sensor.TYPE_ACCELEROMETER -> {
+                          if (useAccelMag) {
+                              lowPass(e.values, gravity, !haveG)
+                              haveG = true
+                              tryAccelMag()
+                          }
+                      }
+                      Sensor.TYPE_MAGNETIC_FIELD -> {
+                          val x = e.values[0]
+                          val y = e.values[1]
+                          val z = e.values[2]
+                          val f = Math.sqrt((x * x + y * y + z * z).toDouble()).toFloat()
+                          field = if (field == 0f) f else field + 0.1f * (f - field)
+                          listener.onQuality(e.accuracy, field)
+                          if (useAccelMag) {
+                              lowPass(e.values, geomag, !haveM)
+                              haveM = true
+                              tryAccelMag()
+                          }
+                      }
+                  }
+              }
+
+              private fun tryAccelMag() {
+                  if (haveG && haveM && SensorManager.getRotationMatrix(rm, null, gravity, geomag)) emit()
+              }
+
+              @Suppress("DEPRECATION")
+              private fun displayRotation(): Int {
+                  val a = ctx as? Activity ?: return 0
+                  return a.windowManager.defaultDisplay.rotation
+              }
+
+              private fun emit() {
+                  val deg = HeadingMath.heading(rm, displayRotation())
+                  val rad = Math.toRadians(deg)
+                  val s = Math.sin(rad).toFloat()
+                  val c = Math.cos(rad).toFloat()
+                  if (!primed) {
+                      sinAvg = s
+                      cosAvg = c
+                      primed = true
+                  } else {
+                      // smooth on the circle (sin/cos) so 359 -> 1 does not jump through 180
+                      sinAvg += 0.18f * (s - sinAvg)
+                      cosAvg += 0.18f * (c - cosAvg)
+                  }
+                  val out = Math.toDegrees(Math.atan2(sinAvg.toDouble(), cosAvg.toDouble())).toFloat()
+                  listener.onHeading(if (out < 0f) out + 360f else out)
+              }
+
+              override fun onAccuracyChanged(s: Sensor, a: Int) {
+                  if (s.type == Sensor.TYPE_MAGNETIC_FIELD) listener.onQuality(a, field)
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/guard
+          cat > app/src/main/java/com/example/guard/CompassView.kt <<'EOF_FILE'
+          package com.example.guard
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.graphics.RadialGradient
+          import android.graphics.RectF
+          import android.graphics.Shader
+          import android.graphics.Typeface
+          import android.view.View
+
+          // The Qibla compass: the dial turns with the phone so "N" always points to true north,
+          // and the Kaaba marker sits at the Qibla bearing. When the marker is under the top pointer you face the Qibla.
+          class CompassView(c: Context) : View(c) {
+              var heading: Float = 0f
+                  set(value) {
+                      field = value
+                      invalidate()
+                  }
+              var qibla: Float = Float.NaN
+                  set(value) {
+                      field = value
+                      invalidate()
+                  }
+              var aligned: Boolean = false
+                  set(value) {
+                      if (field != value) {
+                          field = value
+                          invalidate()
+                      }
+                  }
+              var live: Boolean = false
+                  set(value) {
+                      if (field != value) {
+                          field = value
+                          invalidate()
+                      }
+                  }
+
+              private val d = c.resources.displayMetrics.density
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val path = Path()
+              private val rect = RectF()
+              private var disc: Shader? = null
+
+              init {
+                  keepScreenOn = true
+              }
+
+              override fun onMeasure(wSpec: Int, hSpec: Int) {
+                  val w = MeasureSpec.getSize(wSpec)
+                  val s = if (w > 0) w else (300f * d).toInt()
+                  setMeasuredDimension(s, s)
+              }
+
+              override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+                  super.onSizeChanged(w, h, ow, oh)
+                  val r = w / 2f - 22f * d
+                  disc = RadialGradient(w / 2f, h / 2f, if (r > 1f) r else 1f, 0xFF16405A.toInt(), 0xFF081521.toInt(), Shader.TileMode.CLAMP)
+              }
+
+              private fun label(cv: Canvas, s: String, x: Float, y: Float, size: Float, color: Int) {
+                  p.style = Paint.Style.FILL
+                  p.textAlign = Paint.Align.CENTER
+                  p.typeface = Typeface.DEFAULT_BOLD
+                  p.textSize = size
+                  p.color = color
+                  val fm = p.fontMetrics
+                  cv.drawText(s, x, y - (fm.ascent + fm.descent) / 2f, p)
+              }
+
+              private fun kaaba(cv: Canvas, x: Float, y: Float, s: Float) {
+                  p.style = Paint.Style.FILL
+                  rect.set(x - s / 2f, y - s / 2f, x + s / 2f, y + s / 2f)
+                  p.color = 0xFF111111.toInt()
+                  cv.drawRoundRect(rect, s * 0.14f, s * 0.14f, p)
+                  p.color = 0xFFE6B800.toInt()
+                  cv.drawRect(x - s / 2f, y - s * 0.24f, x + s / 2f, y - s * 0.08f, p)
+                  cv.drawRect(x - s * 0.08f, y + s * 0.04f, x + s * 0.08f, y + s * 0.5f, p)
+                  p.style = Paint.Style.STROKE
+                  p.strokeWidth = 1.5f * d
+                  p.color = if (aligned) T.GREEN else 0xCCFFFFFF.toInt()
+                  cv.drawRoundRect(rect, s * 0.14f, s * 0.14f, p)
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  val w = width.toFloat()
+                  val cx = w / 2f
+                  val cy = height / 2f
+                  val r = w / 2f - 22f * d
+                  if (r <= 0f) return
+
+                  if (aligned) {
+                      p.style = Paint.Style.FILL
+                      p.color = 0x222EE59D
+                      canvas.drawCircle(cx, cy, r + 14f * d, p)
+                  }
+                  p.style = Paint.Style.FILL
+                  p.shader = disc
+                  canvas.drawCircle(cx, cy, r, p)
+                  p.shader = null
+                  p.style = Paint.Style.STROKE
+                  p.strokeWidth = 3f * d
+                  p.color = if (aligned) T.GREEN else 0x55FFFFFF
+                  canvas.drawCircle(cx, cy, r, p)
+
+                  // ticks every 5 degrees (turning with the dial)
+                  p.strokeCap = Paint.Cap.ROUND
+                  for (i in 0 until 72) {
+                      val a = Math.toRadians((i * 5 - heading).toDouble())
+                      val sn = Math.sin(a).toFloat()
+                      val cs = Math.cos(a).toFloat()
+                      val len = if (i % 6 == 0) 14f * d else if (i % 2 == 0) 9f * d else 5f * d
+                      p.strokeWidth = if (i % 6 == 0) 2.2f * d else 1.2f * d
+                      p.color = if (i == 0) T.AMBER else 0x88FFFFFF.toInt()
+                      val r0 = r - 4f * d
+                      canvas.drawLine(cx + r0 * sn, cy - r0 * cs, cx + (r0 - len) * sn, cy - (r0 - len) * cs, p)
+                  }
+
+                  // cardinal letters stay upright
+                  val names = arrayOf("ش", "ق", "ج", "غ")
+                  for (k in 0 until 4) {
+                      val a = Math.toRadians((k * 90 - heading).toDouble())
+                      val rr = r - 34f * d
+                      label(canvas, names[k], cx + rr * Math.sin(a).toFloat(), cy - rr * Math.cos(a).toFloat(), 17f * d, if (k == 0) T.AMBER else T.TEXT)
+                  }
+
+                  // Qibla needle + Kaaba marker
+                  if (!qibla.isNaN()) {
+                      val a = Math.toRadians((qibla - heading).toDouble())
+                      val sn = Math.sin(a).toFloat()
+                      val cs = Math.cos(a).toFloat()
+                      p.style = Paint.Style.STROKE
+                      p.strokeWidth = 3f * d
+                      p.color = if (aligned) T.GREEN else 0xCC2EE59D.toInt()
+                      val rn = r - 76f * d
+                      canvas.drawLine(cx, cy, cx + rn * sn, cy - rn * cs, p)
+                      val rk = r - 60f * d
+                      kaaba(canvas, cx + rk * sn, cy - rk * cs, 28f * d)
+                  }
+
+                  // fixed pointer at the top: the direction the phone is facing
+                  p.style = Paint.Style.FILL
+                  p.color = 0xFFFFFFFF.toInt()
+                  path.reset()
+                  path.moveTo(cx - 9f * d, cy - r - 17f * d)
+                  path.lineTo(cx + 9f * d, cy - r - 17f * d)
+                  path.lineTo(cx, cy - r - 3f * d)
+                  path.close()
+                  canvas.drawPath(path, p)
+
+                  // centre cap
+                  p.color = 0xFFFFFFFF.toInt()
+                  canvas.drawCircle(cx, cy, 6f * d, p)
+                  p.color = 0xFF081521.toInt()
+                  canvas.drawCircle(cx, cy, 2.5f * d, p)
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/guard
           cat > app/src/main/java/com/example/guard/GameMath.java <<'EOF_FILE'
           package com.example.guard;
 
@@ -802,6 +1139,39 @@ jobs:
           }
           EOF_FILE
           mkdir -p app/src/main/java/com/example/guard
+          cat > app/src/main/java/com/example/guard/HeadingMath.java <<'EOF_FILE'
+          package com.example.guard;
+
+          /**
+           * Turns an Android rotation matrix (device -> world, row-major 3x3, world = East, North, Up)
+           * into a compass heading. Pure math, unit-tested.
+           * rotation = Surface.ROTATION_0..3 (0..3).
+           */
+          public final class HeadingMath {
+              private HeadingMath() {}
+
+              /** Heading in degrees clockwise from MAGNETIC north (the sensors' north), in [0, 360). */
+              public static double heading(float[] r, int rotation) {
+                  double e;
+                  double n;
+                  if (Math.abs(r[8]) > 0.6) {
+                      // phone is roughly flat: the compass follows the top of the screen as the user sees it
+                      switch (rotation) {
+                          case 1:  e = r[0];  n = r[3];  break;
+                          case 2:  e = -r[1]; n = -r[4]; break;
+                          case 3:  e = -r[0]; n = -r[3]; break;
+                          default: e = r[1];  n = r[4];
+                      }
+                  } else {
+                      // phone is upright (like taking a photo): the compass follows the back of the phone
+                      e = -r[2];
+                      n = -r[5];
+                  }
+                  return QiblaMath.normalize(Math.toDegrees(Math.atan2(e, n)));
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/guard
           cat > app/src/main/java/com/example/guard/HomePage.kt <<'EOF_FILE'
           package com.example.guard
 
@@ -1037,6 +1407,7 @@ jobs:
                   const val TROPHY = 12
                   const val MEDAL = 13
                   const val LOCK = 14
+                  const val COMPASS = 15
               }
 
               private var fillC = 0
@@ -1220,6 +1591,18 @@ jobs:
                           p.lineTo(15.5f, 11f)
                           canvas.drawPath(p, stroke)
                       }
+                      COMPASS -> {
+                          canvas.drawCircle(12f, 12f, 9f, stroke)
+                          val p = Path()
+                          p.moveTo(12f, 6.5f)
+                          p.lineTo(14.2f, 12f)
+                          p.lineTo(12f, 17.5f)
+                          p.lineTo(9.8f, 12f)
+                          p.close()
+                          paintPath(canvas, p)
+                          fillP.color = tint
+                          canvas.drawCircle(12f, 12f, 1.2f, fillP)
+                      }
                   }
                   canvas.restore()
               }
@@ -1361,6 +1744,118 @@ jobs:
           }
           EOF_FILE
           mkdir -p app/src/main/java/com/example/guard
+          cat > app/src/main/java/com/example/guard/Loc.kt <<'EOF_FILE'
+          package com.example.guard
+
+          import android.Manifest
+          import android.annotation.SuppressLint
+          import android.content.Context
+          import android.content.pm.PackageManager
+          import android.location.Location
+          import android.location.LocationListener
+          import android.location.LocationManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+
+          // Location for the Qibla compass. Used only on the device (the app has no internet permission).
+          object Loc {
+              class Place(val lat: Double, val lon: Double, val alt: Double, val label: String, val gps: Boolean)
+
+              private fun sp(c: Context) = c.getSharedPreferences("qibla", Context.MODE_PRIVATE)
+
+              fun hasPermission(c: Context): Boolean =
+                  c.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                      c.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+              fun saved(c: Context): Place? {
+                  val s = sp(c)
+                  val lat = s.getString("lat", null)?.toDoubleOrNull() ?: return null
+                  val lon = s.getString("lon", null)?.toDoubleOrNull() ?: return null
+                  val alt = s.getString("alt", null)?.toDoubleOrNull() ?: 0.0
+                  return Place(lat, lon, alt, s.getString("label", "") ?: "", s.getBoolean("gps", false))
+              }
+
+              fun save(c: Context, p: Place) {
+                  sp(c).edit()
+                      .putString("lat", p.lat.toString())
+                      .putString("lon", p.lon.toString())
+                      .putString("alt", p.alt.toString())
+                      .putString("label", p.label)
+                      .putBoolean("gps", p.gps)
+                      .apply()
+              }
+
+              fun enabled(c: Context): Boolean {
+                  val lm = c.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+                  return try {
+                      lm.isProviderEnabled(LocationManager.GPS_PROVIDER) || lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+                  } catch (t: Throwable) {
+                      false
+                  }
+              }
+
+              @SuppressLint("MissingPermission")
+              fun lastKnown(c: Context): Location? {
+                  val lm = c.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+                  var best: Location? = null
+                  for (prov in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)) {
+                      val l: Location? = try { lm.getLastKnownLocation(prov) } catch (t: Throwable) { null }
+                      if (l != null && (best == null || l.time > best.time)) best = l
+                  }
+                  return best
+              }
+
+              // One fresh fix (approximate is enough for the Qibla). Calls back with null if it cannot be obtained.
+              @SuppressLint("MissingPermission")
+              fun requestFresh(c: Context, cb: (Location?) -> Unit) {
+                  val lm = c.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+                  val prov: String? = try {
+                      if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) LocationManager.NETWORK_PROVIDER
+                      else if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) LocationManager.GPS_PROVIDER
+                      else null
+                  } catch (t: Throwable) {
+                      null
+                  }
+                  if (prov == null) {
+                      cb(null)
+                      return
+                  }
+                  try {
+                      if (Build.VERSION.SDK_INT >= 30) {
+                          lm.getCurrentLocation(prov, null, c.mainExecutor) { loc -> cb(loc) }
+                      } else {
+                          val h = Handler(Looper.getMainLooper())
+                          var done = false
+                          val l = object : LocationListener {
+                              override fun onLocationChanged(loc: Location) {
+                                  if (!done) {
+                                      done = true
+                                      cb(loc)
+                                  }
+                              }
+
+                              override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+                              override fun onProviderEnabled(provider: String) {}
+                              override fun onProviderDisabled(provider: String) {}
+                          }
+                          lm.requestSingleUpdate(prov, l, Looper.getMainLooper())
+                          h.postDelayed({
+                              if (!done) {
+                                  done = true
+                                  lm.removeUpdates(l)
+                                  cb(null)
+                              }
+                          }, 15000)
+                      }
+                  } catch (t: Throwable) {
+                      cb(null)
+                  }
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/guard
           cat > app/src/main/java/com/example/guard/MainActivity.kt <<'EOF_FILE'
           package com.example.guard
 
@@ -1384,12 +1879,13 @@ jobs:
           import android.widget.TextView
           import android.widget.Toast
 
-          // Hosts the pages (world, quests, journal, achievements, settings) with a bottom navigation bar,
+          // Hosts the pages (world, quests, journal, qibla, achievements, settings) with a bottom navigation bar,
           // celebrations (level up / new region / new badge) and the optional YouTube protection actions.
           // The protection code itself (BlockVpnService / VpnController / WatcherService / BootReceiver) is unchanged.
           class MainActivity : Activity() {
               private lateinit var frame: FrameLayout
               private lateinit var pages: List<Page>
+              private lateinit var qibla: QiblaPage
               private val navIcons = ArrayList<IconView>()
               private val navLabels = ArrayList<TextView>()
               private var current: Page? = null
@@ -1420,7 +1916,8 @@ jobs:
                   root.addView(buildNav(), LinearLayout.LayoutParams(T.MATCH, T.WRAP))
                   setContentView(root)
 
-                  pages = listOf(HomePage(this), QuestsPage(this), JournalPage(this), AchievementsPage(this), SettingsPage(this))
+                  qibla = QiblaPage(this)
+                  pages = listOf(HomePage(this), QuestsPage(this), JournalPage(this), qibla, AchievementsPage(this), SettingsPage(this))
                   val snap = GameStore.snapshot(this)
                   lastXp = snap.xp
                   GameStore.takeCelebrations(this, snap)
@@ -1436,9 +1933,9 @@ jobs:
                   g.setColor(T.NAV_BG)
                   g.setStroke(T.dp(this, 1), 0x22FFFFFF)
                   bar.background = g
-                  val labels = listOf("عالمي", "المهمات", "مذكراتي", "إنجازاتي")
-                  val kinds = listOf(IconView.WORLD, IconView.QUESTS, IconView.BOOK, IconView.TROPHY)
-                  for (i in 0 until 4) {
+                  val labels = listOf("عالمي", "المهمات", "مذكراتي", "القبلة", "إنجازاتي")
+                  val kinds = listOf(IconView.WORLD, IconView.QUESTS, IconView.BOOK, IconView.COMPASS, IconView.TROPHY)
+                  for (i in 0 until labels.size) {
                       val item = LinearLayout(this)
                       item.orientation = LinearLayout.VERTICAL
                       item.gravity = Gravity.CENTER_HORIZONTAL
@@ -1492,7 +1989,7 @@ jobs:
 
               fun goTab(i: Int) = open(i)
               fun goHome() = open(0)
-              fun goSettings() = open(4)
+              fun goSettings() = open(5)
 
               override fun onBackPressed() {
                   if (currentIdx != 0) open(0) else super.onBackPressed()
@@ -1510,6 +2007,15 @@ jobs:
                       .setPositiveButton(yes) { _, _ -> onYes() }
                       .setNegativeButton("إلغاء", null)
                       .show()
+              }
+
+              fun requestLocationPermission() {
+                  requestPermissions(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION), 6)
+              }
+
+              override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+                  if (requestCode == 6) qibla.onPermissionResult()
               }
 
               private fun xpPop(s: String) {
@@ -1611,11 +2117,13 @@ jobs:
               override fun onResume() {
                   super.onResume()
                   if (Prefs.armed(this)) WatcherService.start(this, "ensure")
+                  if (current === qibla) qibla.resumeSensors()
                   h.post(tick)
               }
 
               override fun onPause() {
                   super.onPause()
+                  qibla.pauseSensors()
                   h.removeCallbacks(tick)
               }
           }
@@ -1756,6 +2264,359 @@ jobs:
 
               fun setDbg(c: Context, k: String, v: String) = p(c).edit().putString("dbg_" + k, v).apply()
               fun dbg(c: Context, k: String): String = p(c).getString("dbg_" + k, "") ?: ""
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/guard
+          cat > app/src/main/java/com/example/guard/QiblaMath.java <<'EOF_FILE'
+          package com.example.guard;
+
+          /** Pure Qibla geometry (no Android dependencies, unit-tested). All angles are in degrees, true north = 0, clockwise. */
+          public final class QiblaMath {
+              public static final double KAABA_LAT = 21.4225;
+              public static final double KAABA_LON = 39.8262;
+              private static final double EARTH_RADIUS_KM = 6371.0088;
+
+              private QiblaMath() {}
+
+              /** Normalizes an angle to [0, 360). */
+              public static double normalize(double deg) {
+                  double d = deg % 360.0;
+                  if (d < 0) d += 360.0;
+                  return d;
+              }
+
+              /** Smallest signed rotation that takes heading b to direction a, in (-180, 180]; positive = clockwise. */
+              public static double diff(double a, double b) {
+                  double d = normalize(a - b);
+                  if (d > 180.0) d -= 360.0;
+                  return d;
+              }
+
+              /** Initial great-circle bearing from (lat, lon) to the Kaaba. */
+              public static double bearing(double latDeg, double lonDeg) {
+                  double p1 = Math.toRadians(latDeg);
+                  double p2 = Math.toRadians(KAABA_LAT);
+                  double dl = Math.toRadians(KAABA_LON - lonDeg);
+                  double y = Math.sin(dl) * Math.cos(p2);
+                  double x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl);
+                  return normalize(Math.toDegrees(Math.atan2(y, x)));
+              }
+
+              /** Great-circle (haversine) distance to the Kaaba in kilometres. */
+              public static double distanceKm(double latDeg, double lonDeg) {
+                  double p1 = Math.toRadians(latDeg);
+                  double p2 = Math.toRadians(KAABA_LAT);
+                  double dp = p2 - p1;
+                  double dl = Math.toRadians(KAABA_LON - lonDeg);
+                  double a = Math.sin(dp / 2) * Math.sin(dp / 2) + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) * Math.sin(dl / 2);
+                  return 2 * EARTH_RADIUS_KM * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+              }
+
+              public static boolean atKaaba(double latDeg, double lonDeg) {
+                  return distanceKm(latDeg, lonDeg) < 0.3;
+              }
+
+              /** 0 = north, 1 = north-east, 2 = east ... 7 = north-west. */
+              public static int direction8(double deg) {
+                  return ((int) Math.round(normalize(deg) / 45.0)) % 8;
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/guard
+          cat > app/src/main/java/com/example/guard/QiblaPage.kt <<'EOF_FILE'
+          package com.example.guard
+
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.hardware.GeomagneticField
+          import android.location.Location
+          import android.os.SystemClock
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.HapticFeedbackConstants
+          import android.view.View
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import java.util.Locale
+
+          // "القبلة": a compass that points to the Kaaba. The bearing is computed from your location (great-circle),
+          // corrected from magnetic north to TRUE north with the device's geomagnetic model.
+          class QiblaPage(a: MainActivity) : ScrollPage(a), CompassSensor.Listener {
+              private lateinit var compass: CompassView
+              private lateinit var guide: TextView
+              private lateinit var bearingTv: TextView
+              private lateinit var distTv: TextView
+              private lateinit var placeTv: TextView
+              private lateinit var declTv: TextView
+              private lateinit var qualityTv: TextView
+              private lateinit var warnTv: TextView
+              private lateinit var permBtn: TextView
+              private lateinit var gpsBtn: TextView
+              private lateinit var locSetBtn: TextView
+
+              private val sensor = CompassSensor(a, this)
+              private var place: Loc.Place? = null
+              private var bearing = Double.NaN
+              private var declination = 0f
+              private var trueHeading = 0f
+              private var hasHeading = false
+              private var aligned = false
+              private var quality = -1
+              private var field = 0f
+              private var lastUi = 0L
+              private var shown = false
+              private var status = ""
+              private val dirNames = arrayOf("شمال", "شمال شرق", "شرق", "جنوب شرق", "جنوب", "جنوب غرب", "غرب", "شمال غرب")
+
+              init {
+                  build()
+              }
+
+              private fun infoRow(box: LinearLayout, label: String): TextView {
+                  val r = T.hbox(c)
+                  r.addView(T.text(c, label, 13.5f, T.SUB), LinearLayout.LayoutParams(0, T.WRAP, 1f))
+                  val v = T.text(c, "—", 14f, T.TEXT, true)
+                  r.addView(v)
+                  box.addView(r, T.lpd(c, T.MATCH, T.WRAP, 0, 10, 0, 0))
+                  return v
+              }
+
+              private fun action(label: String, color: Int, onClick: () -> Unit): TextView {
+                  val b = T.button(c, label, T.outline(c, color, 16), color)
+                  b.textSize = 15f
+                  b.setOnClickListener { onClick() }
+                  return b
+              }
+
+              private fun build() {
+                  add(header("القبلة", "اتجاه الكعبة المشرفة من موقعك"), 0)
+
+                  val card = T.cardBox(c, 26, 12)
+                  compass = CompassView(c)
+                  card.addView(compass, LinearLayout.LayoutParams(T.MATCH, T.WRAP))
+                  guide = T.text(c, "", 17f, T.TEXT, true)
+                  guide.gravity = Gravity.CENTER
+                  card.addView(guide, T.lpd(c, T.MATCH, T.WRAP, 0, 4, 0, 6))
+                  add(card, 16)
+
+                  val info = T.cardBox(c)
+                  info.addView(T.text(c, "التفاصيل", 16f, T.TEXT, true))
+                  bearingTv = infoRow(info, "زاوية القبلة (من الشمال الحقيقي)")
+                  distTv = infoRow(info, "المسافة إلى الكعبة")
+                  placeTv = infoRow(info, "الموقع المستخدم")
+                  declTv = infoRow(info, "انحراف الشمال المغناطيسي")
+                  qualityTv = infoRow(info, "دقة البوصلة")
+                  warnTv = T.text(c, "", 13f, T.AMBER)
+                  info.addView(warnTv, T.lpd(c, T.MATCH, T.WRAP, 0, 12, 0, 0))
+                  add(info)
+
+                  val acts = T.cardBox(c)
+                  permBtn = T.button(c, "السماح باستخدام الموقع", T.grad(c, T.GREEN_D, T.GREEN, 16), T.ON_GREEN)
+                  permBtn.textSize = 15f
+                  permBtn.setOnClickListener { a.requestLocationPermission() }
+                  acts.addView(permBtn, T.lpd(c, T.MATCH, T.WRAP))
+                  gpsBtn = action("تحديث موقعي", T.BLUE) { refreshLocation(true) }
+                  acts.addView(gpsBtn, T.lpd(c, T.MATCH, T.WRAP, 0, 10, 0, 0))
+                  locSetBtn = action("فتح إعدادات الموقع في الجوال", T.AMBER) {
+                      try {
+                          a.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                      } catch (t: Throwable) {
+                          a.toast("تعذّر فتح إعدادات الموقع")
+                      }
+                  }
+                  acts.addView(locSetBtn, T.lpd(c, T.MATCH, T.WRAP, 0, 10, 0, 0))
+                  acts.addView(action("اختيار مدينة يدويًا", T.SUB) { pickCity() }, T.lpd(c, T.MATCH, T.WRAP, 0, 10, 0, 0))
+                  add(acts)
+
+                  val tips = T.cardBox(c)
+                  tips.addView(T.text(c, "لأدق نتيجة", 16f, T.TEXT, true))
+                  tips.addView(
+                      T.text(c, "• أبعد الجوال عن المعادن والمغناطيس وأغطية الجوال المغناطيسية.\n• إذا كانت الدقة منخفضة، حرّك الجوال في الهواء على شكل رقم 8 عدة مرات.\n• أمسك الجوال أفقيًا أو بشكل عمودي ثابت، وعندما يصير الكعبة تحت المؤشر الأبيض فأنت باتجاه القبلة.\n• موقعك يُستخدم داخل جهازك فقط ولا يُرسل لأي جهة.", 13f, T.SUB),
+                      T.lpd(c, T.MATCH, T.WRAP, 0, 8, 0, 0)
+                  )
+                  add(tips)
+              }
+
+              private fun pickCity() {
+                  val names = Array(Cities.all.size) { Cities.all[it].name }
+                  AlertDialog.Builder(a, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                      .setTitle("اختر مدينتك")
+                      .setItems(names) { _, i ->
+                          val city = Cities.all[i]
+                          applyPlace(Loc.Place(city.lat, city.lon, 0.0, city.name, false))
+                      }
+                      .show()
+              }
+
+              private fun applyPlace(p: Loc.Place) {
+                  place = p
+                  Loc.save(c, p)
+                  if (QiblaMath.atKaaba(p.lat, p.lon)) {
+                      bearing = Double.NaN
+                      compass.qibla = Float.NaN
+                  } else {
+                      bearing = QiblaMath.bearing(p.lat, p.lon)
+                      compass.qibla = bearing.toFloat()
+                  }
+                  declination = try {
+                      GeomagneticField(p.lat.toFloat(), p.lon.toFloat(), p.alt.toFloat(), System.currentTimeMillis()).declination
+                  } catch (t: Throwable) {
+                      0f
+                  }
+                  updateGuide()
+                  refresh()
+              }
+
+              private fun applyGps(l: Location) {
+                  applyPlace(Loc.Place(l.latitude, l.longitude, if (l.hasAltitude()) l.altitude else 0.0, "موقعك الحالي", true))
+              }
+
+              private fun refreshLocation(force: Boolean) {
+                  if (!Loc.hasPermission(c)) {
+                      status = "لم يُمنح إذن الموقع"
+                      return
+                  }
+                  val cur = place
+                  if (!force && cur != null && !cur.gps) return
+                  val l = Loc.lastKnown(c)
+                  if (l != null) applyGps(l)
+                  if (!Loc.enabled(c)) {
+                      status = "خدمة الموقع مغلقة في الجوال"
+                      return
+                  }
+                  status = "جارٍ تحديد موقعك..."
+                  Loc.requestFresh(c) { loc ->
+                      if (loc != null) {
+                          if (shown) applyGps(loc)
+                      } else if (place == null) {
+                          status = "تعذّر تحديد الموقع"
+                      }
+                  }
+              }
+
+              fun onPermissionResult() {
+                  refreshLocation(true)
+                  refresh()
+              }
+
+              private fun updateGuide() {
+                  if (place == null) return
+                  if (bearing.isNaN()) {
+                      guide.text = "أنت عند الكعبة المشرفة"
+                      guide.setTextColor(T.GREEN)
+                      return
+                  }
+                  if (!hasHeading) {
+                      guide.text = "اتجه نحو " + Math.round(bearing) + "° من الشمال الحقيقي"
+                      guide.setTextColor(T.SUB)
+                      return
+                  }
+                  val diff = QiblaMath.diff(bearing, trueHeading.toDouble())
+                  if (aligned) {
+                      guide.text = "أنت باتجاه القبلة"
+                      guide.setTextColor(T.GREEN)
+                  } else {
+                      val deg = Math.abs(diff).toInt()
+                      guide.text = (if (diff > 0) "أدر الجوال نحو اليمين " else "أدر الجوال نحو اليسار ") + deg + "°"
+                      guide.setTextColor(T.TEXT)
+                  }
+              }
+
+              override fun onHeading(magnetic: Float) {
+                  hasHeading = true
+                  var h = (magnetic + declination) % 360f
+                  if (h < 0f) h += 360f
+                  trueHeading = h
+                  compass.heading = h
+                  compass.live = true
+                  if (!bearing.isNaN()) {
+                      val diff = QiblaMath.diff(bearing, h.toDouble())
+                      val now = if (aligned) Math.abs(diff) <= 5.0 else Math.abs(diff) <= 3.0
+                      if (now && !aligned) compass.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                      aligned = now
+                      compass.aligned = now
+                      val t = SystemClock.uptimeMillis()
+                      if (t - lastUi > 120L) {
+                          lastUi = t
+                          updateGuide()
+                      }
+                  }
+              }
+
+              override fun onQuality(accuracy: Int, field: Float) {
+                  this.quality = accuracy
+                  this.field = field
+              }
+
+              override fun refresh() {
+                  val hasPerm = Loc.hasPermission(c)
+                  permBtn.visibility = if (hasPerm) View.GONE else View.VISIBLE
+                  gpsBtn.visibility = if (hasPerm) View.VISIBLE else View.GONE
+                  locSetBtn.visibility = if (hasPerm && !Loc.enabled(c)) View.VISIBLE else View.GONE
+
+                  val p = place
+                  if (p == null) {
+                      bearingTv.text = "—"
+                      distTv.text = "—"
+                      placeTv.text = if (status.isEmpty()) "غير محدد" else status
+                      declTv.text = "—"
+                      guide.text = "حدّد موقعك لمعرفة اتجاه القبلة"
+                      guide.setTextColor(T.SUB)
+                  } else {
+                      if (bearing.isNaN()) {
+                          bearingTv.text = "—"
+                      } else {
+                          bearingTv.text = Math.round(bearing).toString() + "° · " + dirNames[QiblaMath.direction8(bearing)]
+                      }
+                      distTv.text = String.format(Locale.US, "%,d كم", Math.round(QiblaMath.distanceKm(p.lat, p.lon)))
+                      placeTv.text = p.label + (if (p.gps) " (تلقائي)" else " (يدوي)")
+                      declTv.text = String.format(Locale.US, "%+.1f°", declination)
+                  }
+                  qualityTv.text = if (!sensor.available) "لا يوجد مستشعر"
+                      else when (quality) {
+                          3 -> "عالية"
+                          2 -> "متوسطة"
+                          1 -> "منخفضة"
+                          0 -> "غير موثوقة"
+                          else -> "—"
+                      }
+                  warnTv.text = if (!sensor.available) {
+                      "جهازك لا يحتوي مستشعر بوصلة. اتجه بالدرجات الموضحة أعلاه من الشمال الحقيقي (مع عقارب الساعة)."
+                  } else if (field > 0f && (field < 20f || field > 70f)) {
+                      "يوجد تشويش مغناطيسي محتمل (قوة المجال " + Math.round(field) + " µT). أبعد الجوال عن المعادن والمغناطيس وحرّكه على شكل 8."
+                  } else if (quality in 0..1) {
+                      "دقة البوصلة منخفضة: حرّك الجوال في الهواء على شكل 8 لمعايرتها."
+                  } else {
+                      ""
+                  }
+              }
+
+              private fun startSensors() {
+                  if (sensor.available) sensor.start() else compass.live = false
+              }
+
+              fun pauseSensors() {
+                  sensor.stop()
+              }
+
+              fun resumeSensors() {
+                  if (shown) startSensors()
+              }
+
+              override fun onShown() {
+                  super.onShown()
+                  shown = true
+                  val saved = Loc.saved(c)
+                  if (saved != null) applyPlace(saved)
+                  refreshLocation(false)
+                  startSensors()
+                  refresh()
+              }
+
+              override fun onHidden() {
+                  shown = false
+                  sensor.stop()
+              }
           }
           EOF_FILE
           mkdir -p app/src/main/java/com/example/guard
@@ -2089,8 +2950,8 @@ jobs:
                   add(s3)
 
                   val s4 = section("عن ثبات")
-                  s4.addView(note("ثبات تطبيق إنجازات وتطوير ذاتي: عالم ينمو، ومستويات، ومهمات، وشارات، ومذكرات. كل بياناتك محفوظة على جهازك فقط، والتطبيق لا يحتوي إذن إنترنت فلا يرسل أي شيء. التعثّر يبدأ سلسلة جديدة ولا يُسقط مستواك ولا شاراتك."), T.lpd(c, T.MATCH, T.WRAP, 0, 10, 0, 0))
-                  s4.addView(T.text(c, "الإصدار 21", 12f, T.MUTED), T.lpd(c, T.WRAP, T.WRAP, 0, 10, 0, 0))
+                  s4.addView(note("ثبات تطبيق إنجازات وتطوير ذاتي: عالم ينمو، ومستويات، ومهمات، وشارات، ومذكرات، وبوصلة للقبلة. كل بياناتك محفوظة على جهازك فقط، والتطبيق لا يحتوي إذن إنترنت فلا يرسل أي شيء، والموقع يُستخدم داخل جهازك فقط لحساب القبلة. التعثّر يبدأ سلسلة جديدة ولا يُسقط مستواك ولا شاراتك."), T.lpd(c, T.MATCH, T.WRAP, 0, 10, 0, 0))
+                  s4.addView(T.text(c, "الإصدار 22", 12f, T.MUTED), T.lpd(c, T.WRAP, T.WRAP, 0, 10, 0, 0))
                   add(s4)
               }
 
